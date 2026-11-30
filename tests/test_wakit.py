@@ -247,6 +247,111 @@ class Doctor(unittest.TestCase):
             doctor.require(layout_db("ios"), "android")
 
 
+def android_db(path):
+    """an Android msgstore.db with the tables/columns wakit uses; _id and jid_map.lid_row_id are real row ids"""
+    con = sqlite3.connect(path)
+    for table, cols in doctor.LAYOUTS["android"].items():
+        if table in doctor.OPTIONAL:
+            continue
+        pk = "lid_row_id" if table == "jid_map" else "_id"
+        defs = ['"%s" INTEGER PRIMARY KEY' % c if c == pk else '"%s"' % c for c in cols]
+        if table == "jid_map":
+            defs.append("sort_id INTEGER")
+        con.execute(f'CREATE TABLE "{table}" ({", ".join(defs)})')
+    return con
+
+
+def iphone_folder(root, chats, lid_pairs=()):
+    """an extracted iPhone WhatsApp folder: ChatStorage.sqlite with one text per chat, and LID.sqlite"""
+    os.makedirs(root)
+    con = layout_db("ios")
+    for pk, (jid, name) in enumerate(chats, 1):
+        con.execute("INSERT INTO ZWACHATSESSION(Z_PK, ZCONTACTJID, ZPARTNERNAME, ZSESSIONTYPE, ZHIDDEN) "
+                    "VALUES(?,?,?,0,0)", (pk, jid, name))
+        con.execute("INSERT INTO ZWAMESSAGE(Z_PK, ZCHATSESSION, ZISFROMME, ZMESSAGEDATE, ZMESSAGETYPE, ZTEXT, "
+                    "ZSTANZAID) VALUES(?,?,0,?,0,?,?)", (pk, pk, 700000000 + pk * 60, f"hi from {name} {pk}",
+                                                         f"KEY{pk:04d}"))
+    con.commit()
+    con.execute("VACUUM INTO ?", (os.path.join(root, "ChatStorage.sqlite"),))
+    lid = sqlite3.connect(os.path.join(root, "LID.sqlite"))
+    lid.execute("CREATE TABLE ZWAPHONENUMBERLIDPAIR (Z_PK INTEGER PRIMARY KEY, ZPHONENUMBER, ZLID)")
+    lid.executemany("INSERT INTO ZWAPHONENUMBERLIDPAIR(ZPHONENUMBER, ZLID) VALUES(?,?)", lid_pairs)
+    lid.commit()
+    lid.close()
+
+
+class FromIosLid(unittest.TestCase):
+    """current WhatsApp opens a 1:1 chat by @lid; history under the phone-number id opens empty (#1)"""
+    ALEX, SAM, KIM, LEE, MAX = (f"1555123000{i}@s.whatsapp.net" for i in range(1, 6))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "msgstore.db")
+        con = android_db(self.db)
+        jids = [(self.ALEX, "s.whatsapp.net", 0), ("900001@lid", "lid", 18), (self.MAX, "s.whatsapp.net", 0)]
+        for i, (raw, server, jtype) in enumerate(jids, 1):
+            con.execute("INSERT INTO jid(_id, user, server, agent, device, type, raw_string) VALUES(?,?,?,0,0,?,?)",
+                        (i, raw.split("@")[0], server, jtype, raw))
+        con.execute("INSERT INTO jid_map(lid_row_id, jid_row_id, sort_id) VALUES(2, 1, 7)")  # Alex, known to the app
+        con.execute("INSERT INTO chat(_id, jid_row_id, account_jid_row_id, hidden) VALUES(1, 2, 2, 0)")  # Alex, @lid
+        con.execute("INSERT INTO chat(_id, jid_row_id, account_jid_row_id, hidden) VALUES(2, 3, 3, 0)")  # Max, old id
+        con.commit()
+        con.close()
+        self.ios = os.path.join(self.tmp.name, "ios")
+        iphone_folder(self.ios, [(self.ALEX, "Alex"), (self.SAM, "Sam"), (self.KIM, "Kim"), (self.LEE, "Lee"),
+                                 ("900004@lid", "Lee"), (self.MAX, "Max")],
+                      lid_pairs=[("+15551230002", "900002"), ("15551230004", "900004@lid"), ("15551230005", "900005")])
+
+    def run_from_ios(self, *extra):
+        from wakit import from_ios
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            from_ios.main(["--db", self.db, "--backup", self.ios, "--media-out", os.path.join(self.tmp.name, "m"),
+                           *extra])
+        return out.getvalue()
+
+    def chats(self):
+        con = sqlite3.connect(self.db)
+        rows = con.execute("SELECT j.raw_string, c.jid_row_id = c.account_jid_row_id, "
+                           "(SELECT group_concat(text_data, '|') FROM message WHERE chat_row_id = c._id) "
+                           "FROM chat c JOIN jid j ON j._id = c.jid_row_id").fetchall()
+        maps = dict(con.execute("SELECT lj.raw_string, pj.raw_string FROM jid_map m JOIN jid lj ON lj._id = "
+                                "m.lid_row_id JOIN jid pj ON pj._id = m.jid_row_id"))
+        con.close()
+        return {raw: (same, set((texts or "").split("|")) - {""}) for raw, same, texts in rows}, maps
+
+    def test_one_to_one_chats_land_on_their_lid(self):
+        out = self.run_from_ios("--apply")
+        chats, maps = self.chats()
+        self.assertEqual(chats["900001@lid"], (1, {"hi from Alex 1"}))  # via the app's own jid_map
+        self.assertEqual(chats["900002@lid"], (1, {"hi from Sam 2"}))  # via the iPhone's LID.sqlite: new chat
+        self.assertEqual(chats["900004@lid"], (1, {"hi from Lee 4", "hi from Lee 5"}))  # both iPhone chats, merged
+        self.assertEqual(chats[self.KIM], (1, {"hi from Kim 3"}))  # no @lid known: phone-number id as before
+        self.assertEqual(chats[self.MAX], (1, {"hi from Max 6"}))  # the app's existing chat for him, not a second one
+        for gone in (self.ALEX, self.SAM, self.LEE, "900005@lid"):
+            self.assertNotIn(gone, chats)
+        self.assertEqual(maps["900002@lid"], self.SAM)  # new lids are tied to the number, as the app does
+        self.assertEqual(maps["900004@lid"], self.LEE)
+        self.assertEqual(maps["900001@lid"], self.ALEX)  # the app's own row is left alone
+        self.assertIn("lid:    4 1:1 chats moved from their phone-number id to their @lid (1 via this db's jid_map, "
+                      "3 via the iPhone's own pairs; 3 jid_map rows added)", out)
+        self.assertIn("lid:    1 1:1 chats have no known @lid", out)
+
+    def test_dry_run_changes_nothing(self):
+        before = open(self.db, "rb").read()
+        out = self.run_from_ios()
+        self.assertIn("dry run - nothing written", out)
+        self.assertEqual(open(self.db, "rb").read(), before)
+
+    def test_iphone_lids_tolerates_missing_or_unknown_tables(self):
+        from wakit import from_ios
+        self.assertEqual(from_ios.iphone_lids(self.tmp.name), {})  # no LID.sqlite / ContactsV2.sqlite here
+        open(os.path.join(self.tmp.name, "LID.sqlite"), "wb").close()  # empty file: no such table
+        self.assertEqual(from_ios.iphone_lids(self.tmp.name), {})
+        self.assertEqual(from_ios.iphone_lids(self.ios)[self.SAM], "900002@lid")  # "+" and "@lid" forms read
+
+
 def wa_tar(db=b"SQLite format 3\x00" + b"\x00" * 100, extra=()):
     """a tar laid out like `adb backup` of WhatsApp: _manifest first, then the app's folders"""
     files = [("apps/com.whatsapp/_manifest", b"1\ncom.whatsapp\n231000\n"),

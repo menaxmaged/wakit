@@ -24,7 +24,10 @@ import wakit renumbers `sort_id` across the whole database in time order (`0 …
 
 **New chats** need the state columns the app expects (`chat_encryption_state = 2`, `plaintext_disabled = 1`, …).
 wakit copies them from a chat the app created itself. `account_jid_row_id` is unique and equals `jid_row_id`.
-Since the move to `@lid`, one-to-one chats are keyed by the `@lid` jid (jid `type` 18).
+Since the move to `@lid`, one-to-one chats are keyed by the `@lid` jid (jid `type` 18). A chat keyed by the
+phone-number jid still holds its messages (search finds them), but the app opens the `@lid` chat, which is empty.
+So `from-ios` moves each phone-number chat from the iPhone to the contact's `@lid` before matching chats, and
+adds a `jid_map` row (`lid_row_id` → phone-number `jid_row_id`, next `sort_id`) for a lid the app hadn't mapped.
 
 **Installing on the phone.** The database must keep the app's owner (`u0_aNNN`) and its SELinux label
 (`u:object_r:app_data_file:s0:cNNN,cNNN`), or WhatsApp reports *"something went wrong with chat history"*.
@@ -66,6 +69,16 @@ iPhone types: 0 text, 1 image, 2 video, 3 audio, 4 contact, 5 location, 8 docume
   - `ZWAMEDIAITEM.ZMETADATA` holds reply context: field 5 is the quoted message id, 6 its sender, and 19 the quoted message, with `{1: text}` for text.
 
   wakit writes the same fields for the messages it adds.
+
+Older iPhone chats are keyed by the phone-number jid. Two other databases in the same folder pair numbers
+with `@lid` ids, often for contacts the Android app hasn't seen yet (so they aren't in its `jid_map`):
+
+| Database: table | Columns |
+|---|---|
+| `LID.sqlite`: `ZWAPHONENUMBERLIDPAIR` | `ZPHONENUMBER` (digits), `ZLID` (digits) |
+| `ContactsV2.sqlite`: `ZWAADDRESSBOOKCONTACT` | `ZWHATSAPPID` (phone-number jid), `ZLID` (`…@lid`) |
+
+On one real backup, every pair found in both these tables and the Android `jid_map` (243) had the same lid.
 
 ## iPhone backups
 
