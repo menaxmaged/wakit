@@ -5,6 +5,7 @@
 - `doctor` reads `.ab` adb backups.
 - GUI redesign: guided workflows with a working folder that fills in every path, step ticks and resume, plain-language field names with extra options folded away, a connected-phone indicator, clearer run results, and confirmation dialogs. Backup keys and passwords are no longer saved in the browser.
 - `crypt decrypt` / `encrypt` create the output folder if it's missing.
+- `from-ios`: 1:1 chats no longer open empty on current WhatsApp. The iPhone keeps older chats under the phone-number id, but the app opens a 1:1 chat by its `@lid` id. Each such chat now moves to the contact's `@lid`, found in the Android `jid_map` or in the iPhone's own `LID.sqlite` / `ContactsV2.sqlite`; it joins the app's existing chat (or one already under the old id), and a new lid gets its `jid_map` row. The run says how many chats moved and how many have no known `@lid` (#1).
 
 ## 0.3.0 (2026-10-27)
 - `wakit doctor`: identifies a database, iPhone backup, `.crypt14`/`.crypt15` file or chat export, shows what's in it, and checks its layout. Every command that writes now runs the same check first and refuses an unknown layout, without changing anything.

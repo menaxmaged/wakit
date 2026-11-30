@@ -4,6 +4,8 @@ Point --backup at a full unencrypted iPhone backup (the folder holding Manifest.
 already extracted from one (holding ChatStorage.sqlite and Message/ - see `wakit ios-backup extract`).
 1:1 chats and groups are imported; statuses and broadcast lists are not. Chats are matched by jid (@lid or
 @g.us), so iPhone and Android history of the same person land in one chat; missing 1:1 chats are created.
+Current WhatsApp opens 1:1 chats by @lid, so a chat the iPhone keeps under a phone-number id is moved to the
+contact's @lid first, found in the Android db's jid_map or the iPhone's LID.sqlite / ContactsV2.sqlite.
 Messages already in the chat (same message id, or same sender + text/media type at about the same time, as
 for text exports) are skipped, so re-running never duplicates.
 
@@ -139,6 +141,77 @@ def create_direct_chat(cur, jid_id, first_ts):
                        list(vals.values())).lastrowid
 
 
+def android_lids(cur):
+    """{phone-number jid: @lid jid} from the Android db's jid_map, which the app fills itself"""
+    return dict(cur.execute(
+        "SELECT pj.raw_string, lj.raw_string FROM jid_map m JOIN jid pj ON pj._id = m.jid_row_id "
+        "JOIN jid lj ON lj._id = m.lid_row_id WHERE pj.server = 's.whatsapp.net' AND lj.server = 'lid'"))
+
+
+def iphone_lids(root):
+    """{phone-number jid: @lid jid} from the iPhone's own tables, next to ChatStorage.sqlite in the backup:
+    LID.sqlite (ZWAPHONENUMBERLIDPAIR) and ContactsV2.sqlite (ZWAADDRESSBOOKCONTACT.ZLID). Either may be
+    missing, or have a layout we don't know; then it's simply not used."""
+    out = {}
+    for name, q in (("LID.sqlite", "SELECT ZPHONENUMBER, ZLID FROM ZWAPHONENUMBERLIDPAIR"),
+                    ("ContactsV2.sqlite", "SELECT ZWHATSAPPID, ZLID FROM ZWAADDRESSBOOKCONTACT")):
+        path = os.path.join(root, name)
+        if not os.path.exists(path):
+            continue
+        con = sqlite3.connect(f"file:{path}?immutable=1", uri=True)
+        try:
+            for pn, lid in con.execute(q):
+                pn, lid = str(pn or "").split("@")[0].lstrip("+"), str(lid or "").split("@")[0]
+                if pn.isdigit() and lid.isdigit():
+                    out.setdefault(f"{pn}@s.whatsapp.net", f"{lid}@lid")
+        except sqlite3.Error:
+            pass
+        finally:
+            con.close()
+    return out
+
+
+def use_lids(chats, android, iphone):
+    """Current WhatsApp opens a 1:1 chat by the contact's @lid id: history under the phone-number id stays in
+    the db, but the chat opens empty. Move each phone-number chat to its @lid (this db's jid_map first, then the
+    iPhone's own pairs) before matching, merging it with the iPhone's @lid chat of the same person if there is
+    one. Returns (chats, {"android": n, "iphone": n, "none": n}) - phone-number chats by where their @lid came
+    from; "none" keep their phone-number id."""
+    out, stats = {}, {"android": 0, "iphone": 0, "none": 0}
+    for jid, c in chats.items():
+        if not c["group"] and jid.endswith("@s.whatsapp.net"):
+            lid, src = (android[jid], "android") if jid in android else \
+                       (iphone[jid], "iphone") if jid in iphone else (None, "none")
+            stats[src] += 1
+            if lid:
+                c = dict(c, jid=lid, pn=jid, map_pn=src == "iphone")
+        prev = out.get(c["jid"])
+        if prev is None:
+            out[c["jid"]] = c
+            continue
+        out[c["jid"]] = dict(prev, rows=sorted(prev["rows"] + c["rows"], key=lambda r: r["ts"]),
+                             hidden=prev["hidden"] and c["hidden"], name=prev["name"] or c["name"],
+                             pn=prev.get("pn") or c.get("pn"), map_pn=prev.get("map_pn") or c.get("map_pn"))
+    return out, stats
+
+
+def find_chat(cur, jid):
+    return cur.execute("SELECT c._id, c.hidden FROM chat c JOIN jid j ON j._id=c.jid_row_id WHERE j.raw_string=?",
+                       (jid,)).fetchone()
+
+
+def map_lid(cur, lid_raw, pn_raw):
+    """add the lid -> phone-number row to jid_map, as the app does, unless the lid is mapped already"""
+    lid_id = ensure_jid(cur, lid_raw)
+    if cur.execute("SELECT 1 FROM jid_map WHERE lid_row_id=?", (lid_id,)).fetchone():
+        return False
+    vals = {"lid_row_id": lid_id, "jid_row_id": ensure_jid(cur, pn_raw)}
+    if "sort_id" in {r[1] for r in cur.execute("PRAGMA table_info(jid_map)")}:
+        vals["sort_id"] = cur.execute("SELECT coalesce(max(sort_id), 0) + 1 FROM jid_map").fetchone()[0]
+    cur.execute(f'INSERT INTO jid_map({",".join(vals)}) VALUES({",".join("?" * len(vals))})', list(vals.values()))
+    return True
+
+
 def insert(cur, chat_id, rows, media_out, folders, tmp):
     fts = w.has_fts(cur)
     first = cur.execute("SELECT coalesce(max(sort_id), 0) + 1 FROM message").fetchone()[0]
@@ -208,15 +281,18 @@ def main(argv=None):
     doctor.require(con, "android", a.db)
     bak = w.backup(a.db) if a.apply else None
     cur = con.cursor()
+    messages_read, chats_read = sum(len(c["rows"]) for c in chats.values()), len(chats)
+    chats, lids = use_lids(chats, android_lids(cur), iphone_lids(a.backup))
     cur.execute("BEGIN")
     fmt = lambda ms: datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d %H:%M")
-    totals, counts, created, already, report = 0, {}, 0, 0, []
+    totals, counts, created, already, report, mapped = 0, {}, 0, 0, [], 0
     try:
         with tempfile.TemporaryDirectory() as tmp:
             for jid, c in sorted(chats.items(), key=lambda kv: -len(kv[1]["rows"])):
                 rows = c["rows"]
-                hit = cur.execute("SELECT c._id, c.hidden FROM chat c JOIN jid j ON j._id=c.jid_row_id "
-                                  "WHERE j.raw_string=?", (jid,)).fetchone()
+                # an older Android db may keep the person's history under the phone-number id: use that chat
+                # rather than split the history over two chats
+                hit = find_chat(cur, jid) or (c.get("pn") and find_chat(cur, c["pn"]))
                 if hit:
                     chat_id = hit[0]
                     keys = {k for (k,) in cur.execute("SELECT key_id FROM message WHERE chat_row_id=?", (chat_id,))}
@@ -236,7 +312,9 @@ def main(argv=None):
                 if chat_id is None:
                     chat_id = create_direct_chat(cur, ensure_jid(cur, jid), rows[0]["ts"])
                     created += 1
-                elif hit[1] and not c["hidden"]:
+                if c.get("map_pn") and map_lid(cur, jid, c["pn"]):
+                    mapped += 1
+                if hit and hit[1] and not c["hidden"]:
                     cur.execute("UPDATE chat SET hidden=0 WHERE _id=?", (chat_id,))
                 insert(cur, chat_id, rows, media_out if a.apply else None, folders, tmp)
                 cur.execute("UPDATE chat SET created_timestamp=min(coalesce(nullif(created_timestamp, 0), ?), ?) "
@@ -249,8 +327,15 @@ def main(argv=None):
                 w.renumber_sort_ids(cur)
                 for _, chat_id, _, _ in report:
                     w.point_chat_at_last(cur, chat_id)
-        print(f"backup: {sum(len(c['rows']) for c in chats.values())} messages in {len(chats)} chats; skipped "
+        print(f"backup: {messages_read} messages in {chats_read} chats; skipped "
               + ", ".join(f"{v} {k}" for k, v in skipped.items()))
+        if any(lids.values()):
+            print(f"lid:    {lids['android'] + lids['iphone']} 1:1 chats moved from their phone-number id to their "
+                  f"@lid ({lids['android']} via this db's jid_map, {lids['iphone']} via the iPhone's own pairs; "
+                  f"{mapped} jid_map rows added)")
+        if lids["none"]:
+            print(f"lid:    {lids['none']} 1:1 chats have no known @lid and keep their phone-number id - current "
+                  f"WhatsApp may open those empty")
         print(f"skip:   {already} already in the db")
         print(f"import: {totals} messages into {len(report)} chats ({created} new): "
               + ", ".join(f"{v} {k}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])))
