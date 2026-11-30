@@ -48,7 +48,7 @@ def read_backup(root):
     if not os.path.exists(db):
         w.die(f"no ChatStorage.sqlite in {root}")
     con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
-    doctor.require(con, "ios", "the iPhone's ChatStorage.sqlite")
+    doctor.require(con, "ios", "the iPhone's ChatStorage.sqlite", reading=True)
     chats = {pk: {"jid": jid, "name": name, "group": stype == 1, "hidden": bool(hidden), "rows": []}
              for pk, jid, name, stype, hidden in con.execute(
                  "SELECT Z_PK, ZCONTACTJID, ZPARTNERNAME, ZSESSIONTYPE, coalesce(ZHIDDEN, 0) FROM ZWACHATSESSION "

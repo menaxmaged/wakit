@@ -67,6 +67,9 @@ LAYOUTS = {
 }
 # tables that may be missing altogether: .crypt14/.crypt15 backups leave out the search index
 OPTIONAL = {"message_ftsv2"}
+# tables only the commands that write into a database of that kind use; reading it works without them.
+# Current iPhone WhatsApp (iOS 26/27) has no ZWAMESSAGE_fts, which only to-ios writes to.
+WRITE_ONLY = {"ios": {"ZWAMESSAGE_fts"}}
 NAMES = {"android": "Android WhatsApp database (msgstore.db)", "ios": "iPhone WhatsApp database (ChatStorage.sqlite)",
          "wa": "Android contacts database (wa.db)", "stickers": "Android stickers database (stickers.db)"}
 
@@ -95,10 +98,13 @@ def detect(con):
     return None, have
 
 
-def missing(have, kind):
-    """[(table, [missing columns])] - a missing table is listed with all its columns"""
+def missing(have, kind, reading=False):
+    """[(table, [missing columns])] - a missing table is listed with all its columns.
+    reading=True leaves out the tables only writers use (WRITE_ONLY)."""
     out = []
     for table, cols in LAYOUTS[kind].items():
+        if reading and table in WRITE_ONLY.get(kind, ()):
+            continue
         if table not in have:
             if table not in OPTIONAL:
                 out.append((table, cols))
@@ -109,12 +115,13 @@ def missing(have, kind):
     return out
 
 
-def require(con, kind, label="the database"):
-    """refuse to write into a database whose layout wakit does not know; called by every command that writes"""
+def require(con, kind, label="the database", reading=False):
+    """refuse a database whose layout wakit does not know; called by every command that writes, before it
+    writes into it (or, with reading=True, before it reads from it)"""
     found, have = detect(con)
     if found != kind:
         die(f"{label} is not a {NAMES[kind]}" + (f" - it looks like a {NAMES[found]}" if found else ""))
-    gaps = missing(have, kind)
+    gaps = missing(have, kind, reading)
     if gaps:
         lines = "\n".join(f"  {t}: {', '.join(c)}" for t, c in gaps)
         die(f"{label} has a WhatsApp layout wakit doesn't know yet - nothing was changed. Missing:\n{lines}\n"
@@ -153,7 +160,13 @@ def report_sqlite(path, label=None):
     healthy = ok == "ok"
     if kind:
         gaps = missing(have, kind)
-        if gaps:
+        if gaps and not missing(have, kind, reading=True):
+            healthy = False
+            print("layout:    readable - wakit can import from it (from-ios), but will refuse to write into it "
+                  "(to-ios). Missing:")
+            for t, cols in gaps:
+                print(f"             {t}: {', '.join(cols)}")
+        elif gaps:
             healthy = False
             print("layout:    NOT RECOGNISED - wakit will refuse to write into it. Missing:")
             for t, cols in gaps:

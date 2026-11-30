@@ -246,6 +246,33 @@ class Doctor(unittest.TestCase):
         with self.assertRaises(SystemExit):
             doctor.require(layout_db("ios"), "android")
 
+    def test_iphone_without_search_index_is_readable(self):
+        # current iPhone WhatsApp has no ZWAMESSAGE_fts: from-ios only reads ChatStorage, to-ios writes the index
+        con = layout_db("ios", skip_tables=("ZWAMESSAGE_fts",))
+        have = doctor.detect(con)[1]
+        self.assertEqual(doctor.missing(have, "ios", reading=True), [])
+        doctor.require(con, "ios", reading=True)  # does not exit
+        with self.assertRaises(SystemExit) as e:
+            doctor.require(con, "ios")
+        self.assertIn("ZWAMESSAGE_fts", str(e.exception))
+
+    def test_reading_still_needs_the_tables_it_reads(self):
+        con = layout_db("ios", drop=("ZWAMESSAGE", "ZTEXT"))
+        self.assertEqual(doctor.missing(doctor.detect(con)[1], "ios", reading=True), [("ZWAMESSAGE", ["ZTEXT"])])
+
+    def test_report_says_readable_without_search_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ChatStorage.sqlite")
+            con = layout_db("ios", skip_tables=("ZWAMESSAGE_fts",))
+            con.execute("VACUUM INTO ?", (path,))
+            con.close()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                healthy = doctor.report_sqlite(path)
+        self.assertFalse(healthy)  # to-ios would refuse it, so doctor still exits 1
+        self.assertIn("readable - wakit can import from it (from-ios)", out.getvalue())
+        self.assertIn("ZWAMESSAGE_fts: _id, content", out.getvalue())
+
 
 def wa_tar(db=b"SQLite format 3\x00" + b"\x00" * 100, extra=()):
     """a tar laid out like `adb backup` of WhatsApp: _manifest first, then the app's folders"""
