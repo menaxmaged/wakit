@@ -53,7 +53,7 @@ were *received*) or the same media type (about 1 min).
 | `ZWAMESSAGE` | messages: `ZMESSAGEDATE` (seconds since 2001-01-01), `ZISFROMME`, `ZMESSAGETYPE`, `ZTEXT`, `ZSTANZAID` (= Android `key_id`), `ZSORT`, `ZGROUPMEMBER`, `ZMEDIAITEM` |
 | `ZWAMEDIAITEM` | every message has one. For media: `ZMEDIALOCALPATH` (`Media/<chat jid>/<x>/<y>/<uuid>.<ext>`), `ZXMPPTHUMBPATH`, size, duration, and height/width in `ZLATITUDE`/`ZLONGITUDE` |
 | `ZWAGROUPMEMBER`, `ZWAGROUPINFO` | group senders and group rows |
-| `ZWAMESSAGE_fts` | FTS3 search: `_id` = message `Z_PK`, `content` = text |
+| `ZWAMESSAGE_fts` | FTS3 search: `_id` = message `Z_PK`, `content` = text. Missing in current WhatsApp (seen on iOS 26.5 and 27.2); only `to-ios` writes it, so `from-ios` reads such a database and `to-ios` refuses it |
 | `Z_PRIMARYKEY` | Core Data's next id per entity (`Z_MAX`), which must be raised after inserting |
 
 iPhone types: 0 text, 1 image, 2 video, 3 audio, 4 contact, 5 location, 8 document, 11 GIF, 14 deleted, 15 sticker.

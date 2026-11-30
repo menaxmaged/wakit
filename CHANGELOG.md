@@ -5,6 +5,7 @@
 - `doctor` reads `.ab` adb backups.
 - GUI redesign: guided workflows with a working folder that fills in every path, step ticks and resume, plain-language field names with extra options folded away, a connected-phone indicator, clearer run results, and confirmation dialogs. Backup keys and passwords are no longer saved in the browser.
 - `crypt decrypt` / `encrypt` create the output folder if it's missing.
+- `from-ios` works with current iPhone WhatsApp, whose `ChatStorage.sqlite` has no `ZWAMESSAGE_fts` search table. Only `to-ios` writes that table, so the layout check asks for it only there, and `doctor` now says such a database is readable instead of "not recognised" (#2).
 
 ## 0.3.0 (2026-10-27)
 - `wakit doctor`: identifies a database, iPhone backup, `.crypt14`/`.crypt15` file or chat export, shows what's in it, and checks its layout. Every command that writes now runs the same check first and refuses an unknown layout, without changing anything.
