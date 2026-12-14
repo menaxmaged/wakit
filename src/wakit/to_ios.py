@@ -162,6 +162,19 @@ def find_media(media_root, path):
     return full if os.path.isfile(full) else None
 
 
+def missing_label(r):
+    """the text that stands in for a photo, video, voice note... whose file is gone"""
+    md, t = r["media"], r["type"]
+    path = (md["path"] or "").lower()
+    if t == 2:
+        what = "Message vocal" if "voice notes" in path or path.endswith((".opus", ".ogg")) else "Audio"
+    elif t == 9:
+        what = "Document" + (f" {md['name']}" if md["name"] else "")
+    else:
+        what = {1: "Photo", 3: "Vidéo", 13: "GIF"}.get(t, "Fichier")
+    return f"[{what} non disponible]"
+
+
 # --- the iPhone side ---
 def file_id(rel):
     return hashlib.sha1(f"{DOMAIN}-{rel}".encode()).hexdigest()
@@ -231,6 +244,18 @@ class Backup:
 
     def replace_chatstorage(self, src):
         shutil.copyfile(src, self.chat_path)
+        # The iPhone still holds the old database's -wal/-shm next to it, and a restore does not delete files the
+        # backup lacks: SQLite would replay the old pages over the new file and corrupt it ("table Z_PRIMARYKEY
+        # already exists", "no such table: main.ZWAMESSAGE"). Restoring empty ones overwrites them, and SQLite
+        # discards an empty -wal.
+        for ext in ("-wal", "-shm"):
+            rel = "ChatStorage.sqlite" + ext
+            fid = file_id(rel)
+            os.makedirs(os.path.dirname(self.path(fid)), exist_ok=True)
+            open(self.path(fid), "wb").close()
+            self.man.execute("INSERT OR REPLACE INTO Files VALUES(?,?,?,1,?)",
+                             (fid, DOMAIN, rel, self.record(rel, 0, False)))
+            self.known.add(rel)
         arch = plistlib.loads(self.template)
         attrs = next(o for o in arch["$objects"] if isinstance(o, dict) and "Mode" in o)
         attrs.update(Size=os.path.getsize(src), LastModified=int(time.time()))
@@ -290,6 +315,14 @@ class Writer:
         self.members = {(s, j): pk for pk, s, j in ios.execute(
             "SELECT Z_PK, ZCHATSESSION, ZMEMBERJID FROM ZWAGROUPMEMBER")}
         self.files, self.thumbs, self.missing = [], [], 0
+        # Core Data entity numbers differ between WhatsApp versions: read them instead of assuming them
+        self.ent = dict(ios.execute("SELECT Z_NAME, Z_ENT FROM Z_PRIMARYKEY"))
+        need = ("WAChatSession", "WAGroupInfo", "WAGroupMember", "WAMediaItem", "WAMessage")
+        lost = [n for n in need if n not in self.ent]
+        if lost:
+            die(f"Z_PRIMARYKEY has no entity for {', '.join(lost)} - unknown WhatsApp layout, nothing was changed")
+        # newer WhatsApp builds keep no search index in ChatStorage.sqlite
+        self.fts = ios.execute("SELECT 1 FROM sqlite_master WHERE name='ZWAMESSAGE_fts'").fetchone() is not None
 
     def next_pk(self, entity):
         self.pk[entity] += 1
@@ -301,13 +334,13 @@ class Writer:
         if chat["group"]:
             group_info = self.next_pk("WAGroupInfo")
             self.ios.execute("INSERT INTO ZWAGROUPINFO(Z_PK, Z_ENT, Z_OPT, ZSTATE, ZCHATSESSION, ZCREATIONDATE) "
-                             "VALUES(?,5,1,0,?,?)", (group_info, pk, first_ts - APPLE_EPOCH))
+                             "VALUES(?,?,1,0,?,?)", (group_info, self.ent["WAGroupInfo"], pk, first_ts - APPLE_EPOCH))
         self.ios.execute(
             """INSERT INTO ZWACHATSESSION(Z_PK, Z_ENT, Z_OPT, ZARCHIVED, ZCONTACTABID, ZFLAGS, ZHIDDEN,
                    ZIDENTITYVERIFICATIONEPOCH, ZIDENTITYVERIFICATIONSTATE, ZMESSAGECOUNTER, ZREMOVED, ZSESSIONTYPE,
                    ZSPOTLIGHTSTATUS, ZUNREADCOUNT, ZGROUPINFO, ZCONTACTIDENTIFIER, ZCONTACTJID, ZPARTNERNAME, ZETAG)
-               VALUES(?,4,1,?,0,272,?,2147483647,0,1,0,?,?,0,?,?,?,?,?)""",
-            (pk, chat["archived"], chat["hidden"], 1 if chat["group"] else 0, 1 if chat["group"] else -5,
+               VALUES(?,?,1,?,0,272,?,2147483647,0,1,0,?,?,0,?,?,?,?,?)""",
+            (pk, self.ent["WAChatSession"], chat["archived"], chat["hidden"], 1 if chat["group"] else 0, 1 if chat["group"] else -5,
              group_info, chat["pn"], chat["jid"], chat["name"] or (chat["pn"] or chat["jid"]).split("@")[0],
              "lid" if chat["group"] else None))
         return pk
@@ -317,7 +350,8 @@ class Writer:
         if hit is None:
             hit = self.next_pk("WAGroupMember")
             self.ios.execute("INSERT INTO ZWAGROUPMEMBER(Z_PK, Z_ENT, Z_OPT, ZCONTACTABID, ZISACTIVE, ZISADMIN, "
-                             "ZCHATSESSION, ZMEMBERJID) VALUES(?,6,1,0,0,0,?,?)", (hit, session, jid))
+                             "ZCHATSESSION, ZMEMBERJID) VALUES(?,?,1,0,0,0,?,?)",
+                             (hit, self.ent["WAGroupMember"], session, jid))
             self.members[(session, jid)] = hit
         return hit
 
@@ -354,7 +388,7 @@ class Writer:
                 self.thumbs.append((r["type"] == 1, src, f"Message/{thumb}"))
         cols = ["Z_PK", "Z_ENT", "Z_OPT", "ZMESSAGE", "ZASPECTRATIO", "ZHACCURACY", "ZCLOUDSTATUS"] + list(v)
         self.ios.execute(f"INSERT INTO ZWAMEDIAITEM({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
-                         [pk, 8, 1, msg_pk, 0.0, 0.0, 0] + list(v.values()))
+                         [pk, self.ent["WAMediaItem"], 1, msg_pk, 0.0, 0.0, 0] + list(v.values()))
         return pk
 
     def message(self, chat, session, r):
@@ -373,12 +407,12 @@ class Writer:
                    ZGROUPEVENTTYPE, ZISFROMME, ZMESSAGEERRORSTATUS, ZMESSAGESTATUS, ZMESSAGETYPE, ZSORT,
                    ZSPOTLIGHTSTATUS, ZSTARRED, ZCHATSESSION, ZGROUPMEMBER, ZMEDIAITEM, ZMESSAGEDATE, ZSENTDATE,
                    ZFROMJID, ZMEDIASECTIONID, ZPUSHNAME, ZSTANZAID, ZTEXT, ZTOJID)
-               VALUES(?,9,1,0,0,0,3,?,0,0,?,?,?,0,?,?,0,-32768,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (pk, self.docid, 16777280 if sent else 16777216, 0 if sent else 2, sent, 6 if sent else 8, ios_type,
+               VALUES(?,?,1,0,0,0,3,?,0,0,?,?,?,0,?,?,0,-32768,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (pk, self.ent["WAMessage"], self.docid, 16777280 if sent else 16777216, 0 if sent else 2, sent, 6 if sent else 8, ios_type,
              1 if r["starred"] else None, session, member, media_pk, date, date,
              None if sent else chat["jid"], section, push_blob(sent, r["ts"], self.me),
              r["key"] or uuid.uuid4().hex[:20].upper(), text, chat["jid"] if sent else None))
-        if text:
+        if text and self.fts:
             self.ios.execute("INSERT INTO ZWAMESSAGE_fts(_id, content) VALUES(?,?)", (pk, text))
 
     def finish_session(self, session):
@@ -482,11 +516,12 @@ def main(argv=None):
                     if src:
                         r["media"]["src"] = src
                         continue
-                    skip("media file missing")
-                    if r["text"] and r["type"] in (1, 3, 13):
-                        r.update(type=0, media=None)  # keep the caption
-                    else:
+                    if r["type"] == 20:  # a missing sticker says nothing worth keeping
+                        skip("sticker file missing (dropped)")
                         r["drop"] = True
+                        continue
+                    skip("media file missing (kept as text)")
+                    r.update(type=0, media=None, text=missing_label(r) + (f"\n{r['text']}" if r["text"] else ""))
             rows = [r for r in rows if not r.get("drop")]
             if not rows:
                 continue
@@ -507,6 +542,8 @@ def main(argv=None):
         wr.save_pks()
         total = sum(counts.values())
         print(f"iphone: {me}, {len(sessions)} chats")
+        print("layout: entities " + ", ".join(f"{n}={wr.ent[n]}" for n in ("WAChatSession", "WAGroupInfo",
+              "WAGroupMember", "WAMediaItem", "WAMessage")) + ("" if wr.fts else ", no search index"))
         print("skip:   " + ", ".join(f"{v} {k}" for k, v in sorted(skipped.items(), key=lambda kv: -kv[1])))
         print(f"skip:   {already} already on the iPhone")
         print(f"add:    {total} messages into {len(report)} chats ({created} new): "

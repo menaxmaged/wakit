@@ -66,7 +66,7 @@ LAYOUTS = {
     "stickers": {"starred_stickers": ["plaintext_hash"], "recent_stickers": ["plaintext_hash"]},
 }
 # tables that may be missing altogether: .crypt14/.crypt15 backups leave out the search index
-OPTIONAL = {"message_ftsv2"}
+OPTIONAL = {"message_ftsv2", "ZWAMESSAGE_fts"}  # newer iPhone builds have no ZWAMESSAGE_fts
 NAMES = {"android": "Android WhatsApp database (msgstore.db)", "ios": "iPhone WhatsApp database (ChatStorage.sqlite)",
          "wa": "Android contacts database (wa.db)", "stickers": "Android stickers database (stickers.db)"}
 
